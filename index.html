@@ -276,6 +276,7 @@ Blob([JSON.stringify(m)],{type:'application/manifest+json'}));document.head.appe
       </div>
       <p class="md:hidden text-[10px] text-gray-500 text-center -mt-3">Vuốt ngang bảng để xem đủ các cột • Chạm vào tên bill để đánh dấu đã xem</p>
       <p id="unpaid-note" class="hidden text-xs text-amber-300/90 bg-amber-500/10 border border-amber-500/20 rounded-xl p-3"></p>
+      <p id="purge-note" class="hidden text-xs text-red-200 bg-red-500/10 border border-red-500/25 rounded-xl p-3"></p>
     </section>
 
     <!-- CÁ NHÂN -->
@@ -769,7 +770,7 @@ function seedData() {
       mk('i3', 'Tiền internet', 195000, { m1: 97500, m2: 97500, m3: 0 }),
       mk('i4', 'Tiền ăn ở nhà', 4034000, { m1: 2017000, m2: 2017000, m3: 0 })
     ],
-    log: [], periods: [], payments: [], debts: [], exportedMonths: []
+    log: [], periods: [], payments: [], debts: [], exportedMonths: [], autoDebtCycles: []
   };
 }
 
@@ -788,7 +789,7 @@ function localLegacy() {
   return null;
 }
 
-let state = { members: [], items: [], log: [], periods: [], payments: [], debts: [], exportedMonths: [], hostId: null, admins: [], allowed: [] };
+let state = { members: [], items: [], log: [], periods: [], payments: [], debts: [], exportedMonths: [], autoDebtCycles: [], hostId: null, admins: [], allowed: [] };
 let filteredMemberIds = new Set();
 let expandedMemberCards = new Set();
 let expandedDebtFolders = new Set();
@@ -804,7 +805,8 @@ function saveMeta() {
     periods: state.periods || [],
     payments: state.payments || [],
     debts: state.debts || [],
-    exportedMonths: state.exportedMonths || []
+    exportedMonths: state.exportedMonths || [],
+    autoDebtCycles: state.autoDebtCycles || []
   };
   try {
     const size = JSON.stringify(meta).length;
@@ -928,7 +930,7 @@ function getOverdueMonths() {
   const cur = curMonthKey();
   const now = new Date();
   const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-  const monthsWithItems = new Set(state.items.map(getItemMonth));
+  const monthsWithItems = new Set(state.items.filter(i => i.category !== 'Cố định').map(getItemMonth));
   const exported = new Set(state.exportedMonths || []);
   const overdue = [];
   monthsWithItems.forEach(ym => {
@@ -939,6 +941,68 @@ function getOverdueMonths() {
   return overdue.sort();
 }
 
+
+/* ================= TỰ ĐỘNG: GHI NỢ SAU MỒNG 5 & DỌN DỮ LIỆU NGÀY 10 ================= */
+const DEBT_DAY = 5, PURGE_DAY = 10, MIN_AUTO_DEBT = 1000;
+let dataFresh = false, itemsFresh = false, maintTimer = null;
+const createdMonth = it => { if (it.ts) { const d = new Date(it.ts); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}`; } return getItemMonth(it); };
+/* Khoản không cố định, thuộc tháng trước (cả theo ngày bill lẫn ngày tạo) */
+const isPurgeable = it => it.category !== 'Cố định' && getItemMonth(it) < curMonthKey() && createdMonth(it) < curMonthKey();
+function scheduleMaintenance() { clearTimeout(maintTimer); maintTimer = setTimeout(runMaintenance, 1500); }
+
+/* Chỉ máy của Chủ nhà chạy, và chỉ khi đã có dữ liệu thật từ server (tránh chạy trên cache cũ) */
+function runMaintenance() {
+  if (!isAdmin || !authUser || curGate !== 'ok' || !dataFresh || !itemsFresh || !FB() || !state.members.length) return;
+  const day = new Date().getDate(), cur = curMonthKey();
+  let changed = false;
+  state.autoDebtCycles = state.autoDebtCycles || [];
+  state.debts = state.debts || [];
+  state.payments = state.payments || [];
+
+  /* 1) Quá mồng 5 mà chưa đóng đủ -> tự ghi vào sổ nợ riêng (1 lần / tháng) */
+  if (day > DEBT_DAY && !state.autoDebtCycles.includes(cur)) {
+    const c = compute(); let n = 0, sum = 0;
+    state.members.forEach(m => {
+      if (m.id === state.hostId) return;
+      const pend = state.payments.filter(p => p.memberId === m.id && p.status === 'pending').reduce((s, p) => s + (Number(p.amount) || 0), 0);
+      const act = state.debts.filter(d => d.memberId === m.id && d.status === 'approved').reduce((s, d) => s + (Number(d.amount) || 0), 0);
+      const due = Math.round((c.net[m.id] || 0) - pend - act);
+      if (due >= MIN_AUTO_DEBT) {
+        state.debts.push({
+          id: uid('debt'), memberId: m.id, amount: due, dueDate: '',
+          note: `Tự động ghi nợ: chưa đóng quỹ sinh hoạt quá hạn mồng ${DEBT_DAY} (${fmtMonthLabel(cur)})`,
+          status: 'approved', auto: true, cycle: cur, createdAt: nowStr(), approvedAt: nowStr(), ts: Date.now()
+        });
+        expandedDebtFolders.add(m.id); n++; sum += due;
+      }
+    });
+    state.autoDebtCycles.push(cur); changed = true;
+    if (n) { addLog(`Tự động ghi nợ ${n} thành viên chưa đóng quỹ quá hạn mồng ${DEBT_DAY}`, sum); showToast(`Đã tự động ghi nợ ${n} thành viên quá hạn mồng ${DEBT_DAY}`); }
+  }
+
+  /* 2) Từ ngày 10: xóa khoản không cố định của tháng trước */
+  if (day >= PURGE_DAY) {
+    const old = state.items.filter(isPurgeable);
+    if (old.length) {
+      const ids = old.map(i => i.id), idSet = new Set(ids);
+      state.items = state.items.filter(i => !idSet.has(i.id));
+      /* Tiền đã đóng cho các khoản vừa xóa không được biến thành số dư âm: bù trừ bằng bút toán kết chuyển */
+      const c2 = compute();
+      state.members.forEach(m => {
+        if (m.id === state.hostId) return;
+        const nn = c2.net[m.id] || 0, st = c2.settled[m.id] || 0;
+        if (nn < 0 && st > 0) {
+          state.payments.push({ id: uid('pay'), memberId: m.id, amount: -Math.min(st, -nn), method: 'cash', note: 'Kết chuyển sau khi dọn dữ liệu tháng trước', proof: null, status: 'approved', auto: true, createdAt: nowStr(), ts: Date.now() });
+        }
+      });
+      FB().delItems(ids).catch(fbErr);
+      addLog(`Tự động xóa ${ids.length} khoản chi không cố định của các tháng trước (ngày ${PURGE_DAY})`);
+      showToast(`Đã tự động dọn ${ids.length} khoản chi tháng trước`);
+      changed = true;
+    }
+  }
+  if (changed) { saveMeta(); renderAll(); }
+}
 
 /* ================= ĐIỀU HƯỚNG ================= */
 const TABS = [
@@ -1042,10 +1106,10 @@ function accessDel(e) {
 let gemLoaded = false;
 window.App = {
   user(u) {
-    authUser = u; gemLoaded = false; gemError = false;
+    authUser = u; gemLoaded = false; gemError = false; dataFresh = false; itemsFresh = false;
     gemCache = { key: '', model: gemCache.model || 'gemini-2.5-flash' };
     loadSeen();
-    if (!u) { Object.assign(state, { members: [], items: [], log: [], periods: [], payments: [], debts: [], exportedMonths: [], admins: [], allowed: [], hostId: null }); applyRole(); renderAll(); setGate('signedout'); }
+    if (!u) { Object.assign(state, { members: [], items: [], log: [], periods: [], payments: [], debts: [], exportedMonths: [], autoDebtCycles: [], admins: [], allowed: [], hostId: null }); applyRole(); renderAll(); setGate('signedout'); }
     else setGate('loading');
   },
   config(c) {
@@ -1063,13 +1127,15 @@ window.App = {
     }
     renderAll();
   },
-  data(d) {
+  data(d, fromCache) {
+    if (fromCache === false) dataFresh = true;
     if (!d) return;
     state.members = d.members || [];
     state.periods = d.periods || [];
     state.payments = d.payments || [];
     state.debts = d.debts || [];
     state.exportedMonths = d.exportedMonths || [];
+    state.autoDebtCycles = d.autoDebtCycles || [];
     state.hostId = d.hostId || (state.members[0] && state.members[0].id) || null;
     const validIds = new Set(state.members.map(m => m.id));
     filteredMemberIds.forEach(id => { if (!validIds.has(id)) filteredMemberIds.delete(id); });
@@ -1077,7 +1143,7 @@ window.App = {
     expandedDebtFolders.forEach(id => { if (!validIds.has(id)) expandedDebtFolders.delete(id); });
     renderAll();
   },
-  items(a) { state.items = a.sort((x, y) => (x.ts || 0) - (y.ts || 0)); renderAll(); },
+  items(a, fromCache) { if (fromCache === false) itemsFresh = true; state.items = a.sort((x, y) => (x.ts || 0) - (y.ts || 0)); renderAll(); },
   log(a) { state.log = a; renderHistory(); },
   seen(d) { applyRemoteSeen(d); },
   error(e) {
@@ -1100,6 +1166,7 @@ function toEmailList(v) {
 /* ================= RENDER ================= */
 function renderAll() {
   renderTable(); renderCards(); renderDebts(); renderHistory(); loadGemSettings(); renderAccess();
+  scheduleMaintenance();
 }
 
 function renderFilterBar() {
@@ -1193,6 +1260,15 @@ function renderTable() {
     note.classList.remove('hidden');
     note.innerHTML = `<i class="fas fa-info-circle mr-1"></i> Có <b>${fmt(c.unpaid)}</b> chưa ai ứng trước — các khoản này sẽ được nộp vào quỹ chung/chủ nhà. Nếu có người đã trả hộ, hãy sửa khoản đó và chọn "Người đã trả".`;
   } else note.classList.add('hidden');
+
+  const pn = $('purge-note');
+  if (pn) {
+    const dd = new Date().getDate(), cnt = state.items.filter(isPurgeable).length;
+    if (cnt > 0 && dd < PURGE_DAY) {
+      pn.classList.remove('hidden');
+      pn.innerHTML = `<i class="fas fa-exclamation-triangle mr-1"></i> Ngày ${PURGE_DAY} (còn ${PURGE_DAY - dd} ngày) hệ thống sẽ tự xóa <b>${cnt}</b> khoản chi không cố định của các tháng trước. Hãy bấm "Xuất file tháng" để lưu PDF trước.`;
+    } else pn.classList.add('hidden');
+  }
 
   updateNewBadges();
 }
@@ -2084,7 +2160,7 @@ function exportData() {
   const copy = {
     v: 1, members: state.members, hostId: state.hostId, items: state.items,
     periods: state.periods, payments: state.payments, debts: state.debts,
-    exportedMonths: state.exportedMonths, log: state.log
+    exportedMonths: state.exportedMonths, autoDebtCycles: state.autoDebtCycles, log: state.log
   };
   const blob = new Blob([JSON.stringify(copy, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
@@ -2194,8 +2270,10 @@ document.addEventListener('click', e => {
         openDialog({ title: 'Xác nhận đã trả nợ?', msg: `${memberName(d.memberId)} trả khoản nợ ${fmt(d.amount)}? Số tiền này sẽ được trừ vào số dư trên thẻ cá nhân.`, okText: 'Xác nhận', cb: () => {
           d.status = 'paid'; d.paidAt = nowStr();
           state.payments = state.payments || [];
-          state.payments.push({
-            id: uid('pay'), memberId: d.memberId, amount: d.amount, method: 'cash',
+          let payAmt = d.amount;
+          if (d.auto) payAmt = Math.max(0, Math.min(d.amount, Math.round(compute().net[d.memberId] || 0)));
+          if (payAmt > 0) state.payments.push({
+            id: uid('pay'), memberId: d.memberId, amount: payAmt, method: 'cash',
             note: 'Trả nợ: ' + (d.note || (d.dueDate ? fmtDate(d.dueDate) : 'Sổ công nợ')), proof: null, status: 'approved', createdAt: nowStr(), ts: Date.now()
           });
           addLog(`${memberName(d.memberId)} đã trả nợ xong`, d.amount);
@@ -2646,6 +2724,7 @@ if (!firebaseConfig.projectId) {
       periods: d.periods || [],
       payments: d.payments || [],
       debts: d.debts || [],
+      autoDebtCycles: d.autoDebtCycles || [],
       exportedMonths: d.exportedMonths || []
     }));
   }
@@ -2677,8 +2756,8 @@ if (!firebaseConfig.projectId) {
   const stopData = () => { unData.forEach(u => u()); unData = []; dataOn = false; };
   const startData = () => {
     if (dataOn) return; dataOn = true;
-    unData.push(onSnapshot(dataRef, s => App.data(s.exists() ? s.data() : null), e => App.error(e)));
-    unData.push(onSnapshot(itemsCol, s => App.items(s.docs.map(d => d.data())), e => App.error(e)));
+    unData.push(onSnapshot(dataRef, s => App.data(s.exists() ? s.data() : null, s.metadata.fromCache), e => App.error(e)));
+    unData.push(onSnapshot(itemsCol, s => App.items(s.docs.map(d => d.data()), s.metadata.fromCache), e => App.error(e)));
     unData.push(onSnapshot(query(logCol, orderBy('ts', 'desc'), limit(150)), s => App.log(s.docs.map(d => d.data())), e => App.error(e)));
   };
 
