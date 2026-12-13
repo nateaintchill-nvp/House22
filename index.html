@@ -940,25 +940,27 @@ function updateNewBadges() {
 /* ================= TÍNH TOÁN ================= */
 function compute() {
   const share = {}, paid = {}, settled = {}, owedFromOthers = {}, paidForOthers = {}, selfPaid = {};
+  const bOwed = {}, bPaid = {}, bXfer = {}, pool = {};
   state.members.forEach(m => {
-    share[m.id] = 0;
-    paid[m.id] = 0;
-    settled[m.id] = 0;
-    owedFromOthers[m.id] = 0;
-    paidForOthers[m.id] = 0;
-    selfPaid[m.id] = 0;
+    share[m.id] = 0; paid[m.id] = 0; settled[m.id] = 0; owedFromOthers[m.id] = 0; paidForOthers[m.id] = 0; selfPaid[m.id] = 0;
+    bOwed[m.id] = {}; bPaid[m.id] = {}; bXfer[m.id] = {}; pool[m.id] = 0;
   });
   let total = 0, unpaid = 0;
   state.items.forEach(it => {
     total += it.amount;
+    const ym = getItemMonth(it);
     state.members.forEach(m => {
       const mShare = it.split[m.id] || 0;
       share[m.id] += mShare;
+      let ctr;
       if (it.payerId === m.id) {
         selfPaid[m.id] += mShare;
+        ctr = -state.members.reduce((s, o) => o.id === m.id ? s : s + (it.split[o.id] || 0), 0);
       } else {
         owedFromOthers[m.id] += mShare;
+        ctr = mShare;
       }
+      if (ctr) bOwed[m.id][ym] = (bOwed[m.id][ym] || 0) + ctr;
     });
     if (it.payerId && paid[it.payerId] !== undefined) {
       paid[it.payerId] += it.amount;
@@ -968,16 +970,36 @@ function compute() {
       unpaid += it.amount;
     }
   });
+  /* Khoản đóng: chỉ phần trỏ vào "thẻ chi tiêu theo tháng" mới được tính là đóng quỹ.
+     Phần trả nợ (debtId) KHÔNG phải tiền nạp vào thẻ. Khoản chuyển sang nợ (method 'xfer') chỉ chuyển số dư sang Sổ Công Nợ. */
   (state.payments || []).forEach(p => {
-    if (p.status === 'approved' && settled[p.memberId] !== undefined) {
-      settled[p.memberId] += Number(p.amount) || 0;
-    }
+    if (p.status !== 'approved' || pool[p.memberId] === undefined) return;
+    payAllocs(p).forEach(a => {
+      const amt = Number(a.amount) || 0;
+      if (a.debtId) return;
+      if (p.method === 'xfer') { if (a.month) bXfer[p.memberId][a.month] = (bXfer[p.memberId][a.month] || 0) + amt; return; }
+      if (a.month) bPaid[p.memberId][a.month] = (bPaid[p.memberId][a.month] || 0) + amt;
+      else pool[p.memberId] += amt; // khoản cũ chưa chỉ định tháng: trừ dần từ tháng cũ nhất
+    });
   });
-  const net = {};
+  const cur = curMonthKey(), net = {}, buckets = {}, xfer = {};
   state.members.forEach(m => {
-    net[m.id] = owedFromOthers[m.id] - paidForOthers[m.id] - settled[m.id];
+    const id = m.id, months = new Set(Object.keys(bOwed[id]));
+    months.add(cur);
+    Object.keys(bPaid[id]).concat(Object.keys(bXfer[id])).forEach(ym => { if (ym >= cur) months.add(ym); });
+    /* Tháng cũ không còn khoản chi nào (đã dọn) thì coi như đã khép sổ */
+    const list = [...months].sort().filter(ym => ym >= cur || bOwed[id][ym] !== undefined).map(ym => {
+      const owed = bOwed[id][ym] || 0, pd = bPaid[id][ym] || 0, xf = bXfer[id][ym] || 0;
+      return { ym, owed, paid: pd, xfer: xf, remain: owed - pd - xf };
+    });
+    let rest = pool[id];
+    if (rest > 0) list.forEach(b => { if (rest > 0 && b.remain > 0) { const t = Math.min(rest, b.remain); b.remain -= t; rest -= t; } });
+    buckets[id] = list;
+    xfer[id] = list.reduce((x, b) => x + b.xfer, 0);
+    net[id] = list.reduce((x, b) => x + b.remain, 0) - rest;
+    settled[id] = owedFromOthers[id] - paidForOthers[id] - xfer[id] - net[id];
   });
-  return { share, paid, settled, owedFromOthers, paidForOthers, selfPaid, net, total, unpaid };
+  return { share, paid, settled, owedFromOthers, paidForOthers, selfPaid, net, buckets, xfer, total, unpaid };
 }
 
 function getOverdueMonths() {
@@ -999,18 +1021,39 @@ function getOverdueMonths() {
 /* ================= THẺ THANH TOÁN: THẺ THÁNG / THẺ NỢ + CHỦ NHÀ PHÂN BỔ LẠI ================= */
 /* Mỗi khoản đóng có allocs = [{debtId|null, amount}]. debtId null = thẻ chi tiêu trong tháng. Khoản cũ không có allocs = thẻ tháng. */
 const payAllocs = p => (Array.isArray(p.allocs) && p.allocs.length) ? p.allocs : [{ debtId: p.debtId || null, amount: Number(p.amount) || 0 }];
-const allocKey = a => a.debtId || 'month';
+const allocKey = a => a.debtId || (a.month ? 'm:' + a.month : 'month');
 function debtPaidSum(debtId) {
   return (state.payments || []).filter(p => p.status === 'approved')
     .reduce((s, p) => s + payAllocs(p).filter(a => a.debtId === debtId).reduce((x, a) => x + (Number(a.amount) || 0), 0), 0);
 }
 const debtRemain = d => d.status === 'approved' ? Math.max(0, (Number(d.amount) || 0) - debtPaidSum(d.id)) : 0;
 const memberActiveDebts = mid => (state.debts || []).filter(d => d.memberId === mid && debtRemain(d) > 0);
-/* Số còn phải đóng cho thẻ chi tiêu tháng = tổng còn phải đóng - phần đã nằm trong các thẻ nợ */
-function monthNeed(mid, c) {
-  c = c || compute();
-  const act = (state.debts || []).filter(d => d.memberId === mid).reduce((s, d) => s + debtRemain(d), 0);
-  return Math.max(0, Math.round((c.net[mid] || 0) - act));
+/* Tổng còn phải đóng của các thẻ chi tiêu (nợ đã chuyển sang Sổ Công Nợ thì không còn nằm ở đây) */
+function monthNeed(mid, c) { return Math.max(0, Math.round(((c || compute()).net[mid]) || 0)); }
+const prevMonthKey = () => { const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - 1); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}`; };
+function bucketLabel(ym) {
+  const cur = curMonthKey();
+  const t = ym === cur ? ' (tháng này)' : ym === prevMonthKey() ? ' (tháng trước)' : ym < cur ? ' (tháng cũ)' : '';
+  return 'Chi tiêu ' + fmtMonthLabel(ym).replace('Tháng', 'tháng') + t;
+}
+/* Thẻ mặc định khi đóng tiền: tháng còn nợ cũ nhất, nếu không có thì tháng này */
+function defaultBucketKey(mid) {
+  const b = (compute().buckets[mid] || []).find(x => x.remain > 0);
+  return 'm:' + (b ? b.ym : curMonthKey());
+}
+/* Chuyển số dư chi tiêu (từ tháng cũ nhất) sang Sổ Công Nợ: trừ khỏi thẻ tháng, không phải tiền đóng */
+function makeDebtTransfer(d, amt) {
+  const c = compute();
+  let left = Math.round(amt != null ? amt : (Number(d.amount) || 0));
+  const allocs = [];
+  (c.buckets[d.memberId] || []).forEach(b => {
+    if (left > 0 && b.remain > 0) { const t = Math.min(left, Math.round(b.remain)); if (t > 0) { allocs.push({ debtId: null, month: b.ym, amount: t }); left -= t; } }
+  });
+  d.xferDone = true;
+  const tot = allocs.reduce((x, a) => x + a.amount, 0);
+  if (!tot) return;
+  state.payments = state.payments || [];
+  state.payments.push({ id: uid('pay'), memberId: d.memberId, amount: tot, method: 'xfer', allocs, debtRef: d.id, auto: true, note: 'Chuyển từ chi tiêu sang Sổ Công Nợ', proof: null, status: 'approved', createdAt: nowStr(), ts: Date.now() });
 }
 /* Tự đóng / mở lại thẻ nợ theo số tiền đã duyệt (không đụng vào nợ chủ nhà đã đánh dấu tay) */
 function syncDebts() {
@@ -1023,41 +1066,53 @@ function syncDebts() {
 }
 function payTargetLabel(p) {
   const al = payAllocs(p).filter(a => Number(a.amount));
-  if (!al.length) return 'Thẻ chi tiêu tháng';
+  if (!al.length) return 'Chi tiêu (chưa chỉ định)';
   const parts = al.map(a => {
-    const d = a.debtId ? (state.debts || []).find(x => x.id === a.debtId) : null;
-    const nm = d ? `Nợ ${fmt(d.amount)}` : 'Thẻ chi tiêu tháng';
+    let nm;
+    if (a.debtId) { const d = (state.debts || []).find(x => x.id === a.debtId); nm = d ? `Nợ ${fmt(d.amount)}${d.dueDate ? ' (hẹn ' + fmtDate(d.dueDate) + ')' : ''}` : 'Thẻ nợ đã xóa'; }
+    else if (a.month) nm = bucketLabel(a.month);
+    else nm = 'Chi tiêu (tự trừ tháng cũ trước)';
     return al.length > 1 ? `${nm}: ${fmt(a.amount)}` : nm;
   });
-  return parts.join(' + ');
+  return (p.method === 'xfer' ? 'Chuyển sang Sổ Công Nợ: ' : '') + parts.join(' + ');
 }
 
 let payDue = 0;
 function buildPayTargets(memberId, debtId) {
-  const need = monthNeed(memberId);
+  const c = compute(), cur = curMonthKey();
+  const bks = (c.buckets[memberId] || []).filter(b => b.remain > 0 || b.ym === cur);
   const debts = memberActiveDebts(memberId);
-  $('pm-target').innerHTML = `<option value="month">Thẻ chi tiêu trong tháng — cần đóng ${fmt(need)}</option>` +
+  $('pm-target').innerHTML = bks.map(b => `<option value="m:${b.ym}">${esc(bucketLabel(b.ym))} — cần đóng ${fmt(Math.max(0, b.remain))}</option>`).join('') +
     debts.map(d => {
       const extra = (d.dueDate ? ' • hẹn ' + fmtDate(d.dueDate) : '') + (d.note ? ' • ' + String(d.note).slice(0, 28) : '');
-      return `<option value="${d.id}">Nợ còn ${fmt(debtRemain(d))}${esc(extra)}</option>`;
+      return `<option value="${d.id}">Công nợ còn ${fmt(debtRemain(d))}${esc(extra)}</option>`;
     }).join('');
-  $('pm-target').value = debtId && debts.some(d => d.id === debtId) ? debtId : 'month';
+  let sel = defaultBucketKey(memberId);
+  if (debtId && debts.some(d => d.id === debtId)) sel = debtId;
+  $('pm-target').value = sel;
+  if (!$('pm-target').value) $('pm-target').selectedIndex = 0;
   applyPayTarget();
 }
 function applyPayTarget() {
   const mid = payMemberId, v = $('pm-target').value;
-  let due = 0, label = 'Thẻ chi tiêu trong tháng';
-  if (v === 'month') due = monthNeed(mid);
-  else { const d = (state.debts || []).find(x => x.id === v); due = d ? debtRemain(d) : 0; label = 'Thẻ nợ'; }
-  const key = v === 'month' ? 'month' : v;
+  let due = 0, label, note;
+  if (v.startsWith('m:')) {
+    const ym = v.slice(2), b = (compute().buckets[mid] || []).find(x => x.ym === ym);
+    due = b ? Math.max(0, Math.round(b.remain)) : 0;
+    label = bucketLabel(ym);
+    note = `H22 ${memberName(mid)} dong quy T${Number(ym.slice(5))}`;
+  } else {
+    const d = (state.debts || []).find(x => x.id === v);
+    due = d ? debtRemain(d) : 0; label = 'Công nợ (trả nợ, không cộng vào quỹ)';
+    note = `H22 ${memberName(mid)} tra no`;
+  }
   const pendingSum = (state.payments || []).filter(p => p.memberId === mid && p.status === 'pending')
-    .reduce((s, p) => s + payAllocs(p).filter(a => allocKey(a) === key).reduce((x, a) => x + (Number(a.amount) || 0), 0), 0);
+    .reduce((x, p) => x + payAllocs(p).filter(a => allocKey(a) === v).reduce((y, a) => y + (Number(a.amount) || 0), 0), 0);
   $('pm-subtitle').innerText = `${label}: ` + (due > 0 ? `cần đóng ${fmt(due)}` : 'không còn số cần đóng') + (pendingSum > 0 ? ` • Đã gửi chờ duyệt: ${fmt(pendingSum)}` : '');
   $('pm-amount').value = due || '';
   $('pm-fill-full').innerText = due > 0 ? `Điền đủ ${fmt(due)}` : '';
   $('pm-fill-full').dataset.val = due;
-  const d0 = new Date();
-  $('pm-note').value = v === 'month' ? `H22 ${memberName(mid)} dong quy T${d0.getMonth() + 1}` : `H22 ${memberName(mid)} tra no`;
+  $('pm-note').value = note;
   payDue = due; checkPayOver(); updateVietQR();
 }
 function checkPayOver() {
@@ -1089,7 +1144,7 @@ function renderPayMgr() {
         ${tag}
         <span class="font-bold text-sm">${esc(memberName(p.memberId))}</span>
         <span class="font-mono font-bold text-sm ${(Number(p.amount) || 0) < 0 ? 'text-red-300' : 'text-emerald-300'}">${fmt(p.amount)}</span>
-        <span class="text-[10px] text-gray-500">${p.method === 'qr' ? 'QR' : 'Tiền mặt'}</span>
+        <span class="text-[10px] text-gray-500">${p.method === 'qr' ? 'QR' : p.method === 'xfer' ? 'Chuyển sang nợ' : 'Tiền mặt'}</span>
         ${p.proof ? `<button data-action="view-pay-proof" data-id="${p.id}" class="text-indigo-300 text-xs underline"><i class="fas fa-image mr-1"></i>Bill</button>` : ''}
       </div>
       <p class="text-[11px] text-cyan-300"><i class="fas fa-folder mr-1"></i>${esc(payTargetLabel(p))}</p>
@@ -1136,7 +1191,7 @@ function openAllocModal(id) {
   const debtIds = new Set((state.debts || []).filter(d => d.memberId === p.memberId && d.status !== 'pending').map(d => d.id));
   allocDraft = {};
   payAllocs(p).forEach(a => {
-    const k = (a.debtId && debtIds.has(a.debtId)) ? a.debtId : 'month';
+    const k = (a.debtId && !debtIds.has(a.debtId)) ? 'month' : allocKey(a);
     allocDraft[k] = (allocDraft[k] || 0) + (Number(a.amount) || 0);
   });
   renderAllocRows();
@@ -1147,10 +1202,17 @@ function renderAllocRows() {
   const mid = $('am-member').value, c = compute();
   const counted = p.status === 'approved' && p.memberId === mid;
   const orig = k => counted ? payAllocs(p).filter(a => allocKey(a) === k).reduce((s, a) => s + (Number(a.amount) || 0), 0) : 0;
-  const rows = [{ k: 'month', label: 'Thẻ chi tiêu trong tháng', need: monthNeed(mid, c) + orig('month') }];
+  const mk = new Set([curMonthKey(), prevMonthKey()]);
+  (c.buckets[mid] || []).forEach(b => { if (b.remain > 0 || orig('m:' + b.ym) > 0) mk.add(b.ym); });
+  Object.keys(allocDraft).forEach(k => { if (k.startsWith('m:')) mk.add(k.slice(2)); });
+  const rows = [...mk].sort().map(ym => {
+    const b = (c.buckets[mid] || []).find(x => x.ym === ym);
+    return { k: 'm:' + ym, label: bucketLabel(ym), need: Math.max(0, (b ? b.remain : 0) + orig('m:' + ym)) };
+  });
+  if (allocDraft.month > 0) rows.push({ k: 'month', label: 'Chi tiêu (chưa chỉ định tháng — tự trừ tháng cũ trước)', need: 0 });
   (state.debts || []).filter(d => d.memberId === mid && d.status !== 'pending').forEach(d => rows.push({
     k: d.id, done: d.status === 'paid', need: debtRemain(d) + orig(d.id),
-    label: `Nợ ${fmt(d.amount)}${d.dueDate ? ' • hẹn ' + fmtDate(d.dueDate) : ''}${d.note ? ' • ' + String(d.note).slice(0, 28) : ''}`
+    label: `Công nợ ${fmt(d.amount)}${d.dueDate ? ' • hẹn ' + fmtDate(d.dueDate) : ''}${d.note ? ' • ' + String(d.note).slice(0, 28) : ''}`
   }));
   $('am-rows').innerHTML = rows.map(r => `<div class="bg-black/25 border border-white/10 rounded-xl p-3 space-y-1.5">
     <div class="flex justify-between gap-2 text-xs"><span class="text-gray-200 min-w-0 break-words">${esc(r.label)}${r.done ? ' ✓ đã trả' : ''}</span><span class="text-gray-500 shrink-0">cần: ${fmt(r.need)}</span></div>
@@ -1173,9 +1235,9 @@ $('am-rows').addEventListener('input', e => {
 $('am-amount').addEventListener('input', () => {
   const amt = Math.round(parseFloat($('am-amount').value) || 0);
   const used = Object.keys(allocDraft).filter(k => allocDraft[k] > 0);
-  if (used.length <= 1) { const k = used[0] || 'month'; allocDraft = { [k]: Math.max(0, amt) }; renderAllocRows(); } else updateAllocRemain();
+  if (used.length <= 1) { const k = used[0] || defaultBucketKey($('am-member').value); allocDraft = { [k]: Math.max(0, amt) }; renderAllocRows(); } else updateAllocRemain();
 });
-$('am-member').addEventListener('change', () => { allocDraft = { month: Math.max(0, Math.round(parseFloat($('am-amount').value) || 0)) }; renderAllocRows(); });
+$('am-member').addEventListener('change', () => { allocDraft = { [defaultBucketKey($('am-member').value)]: Math.max(0, Math.round(parseFloat($('am-amount').value) || 0)) }; renderAllocRows(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('alloc-modal').classList.remove('open'); });
 
 function saveAlloc() {
@@ -1188,7 +1250,7 @@ function saveAlloc() {
   if (sum !== amount) return showToast(`Tổng chia (${fmt(sum)}) chưa khớp tổng tiền (${fmt(amount)})`, true);
   const prev = p.status, st = $('am-status').value;
   p.memberId = mid; p.amount = amount; p.note = $('am-note').value.trim();
-  p.allocs = Object.keys(allocDraft).filter(k => allocDraft[k] > 0).map(k => ({ debtId: k === 'month' ? null : k, amount: allocDraft[k] }));
+  p.allocs = Object.keys(allocDraft).filter(k => allocDraft[k] > 0).map(k => ({ debtId: (k === 'month' || k.startsWith('m:')) ? null : k, month: k.startsWith('m:') ? k.slice(2) : null, amount: allocDraft[k] }));
   p.status = st;
   if (st === 'approved' && prev !== 'approved') p.approvedAt = nowStr();
   if (st === 'pending') delete p.approvedAt;
@@ -1215,13 +1277,18 @@ function runMaintenance() {
   state.debts = state.debts || [];
   state.payments = state.payments || [];
 
+  /* 0) Nợ tự động tạo ở bản cũ chưa được chuyển khỏi thẻ chi tiêu -> chuyển 1 lần */
+  state.debts.forEach(d => {
+    if (d.auto && d.status === 'approved' && !d.xferDone) { makeDebtTransfer(d, debtRemain(d)); changed = true; }
+  });
+
   /* 1) Quá mồng 5 mà chưa đóng đủ -> tự ghi vào sổ nợ riêng (1 lần / tháng) */
   if (day > DEBT_DAY && !state.autoDebtCycles.includes(cur)) {
     const c = compute(); let n = 0, sum = 0;
     state.members.forEach(m => {
       if (m.id === state.hostId) return;
-      const pend = state.payments.filter(p => p.memberId === m.id && p.status === 'pending').reduce((s, p) => s + (Number(p.amount) || 0), 0);
-      const act = state.debts.filter(d => d.memberId === m.id).reduce((s, d) => s + debtRemain(d), 0);
+      const pend = state.payments.filter(p => p.memberId === m.id && p.status === 'pending').reduce((s, p) => s + payAllocs(p).filter(a => !a.debtId).reduce((x, a) => x + (Number(a.amount) || 0), 0), 0);
+      const act = 0;
       const due = Math.round((c.net[m.id] || 0) - pend - act);
       if (due >= MIN_AUTO_DEBT) {
         state.debts.push({
@@ -1229,6 +1296,7 @@ function runMaintenance() {
           note: `Tự động ghi nợ: chưa đóng quỹ sinh hoạt quá hạn mồng ${DEBT_DAY} (${fmtMonthLabel(cur)})`,
           status: 'approved', auto: true, cycle: cur, createdAt: nowStr(), approvedAt: nowStr(), ts: Date.now()
         });
+        makeDebtTransfer(state.debts[state.debts.length - 1]);
         expandedDebtFolders.add(m.id); n++; sum += due;
       }
     });
@@ -1242,15 +1310,6 @@ function runMaintenance() {
     if (old.length) {
       const ids = old.map(i => i.id), idSet = new Set(ids);
       state.items = state.items.filter(i => !idSet.has(i.id));
-      /* Tiền đã đóng cho các khoản vừa xóa không được biến thành số dư âm: bù trừ bằng bút toán kết chuyển */
-      const c2 = compute();
-      state.members.forEach(m => {
-        if (m.id === state.hostId) return;
-        const nn = c2.net[m.id] || 0, st = c2.settled[m.id] || 0;
-        if (nn < 0 && st > 0) {
-          state.payments.push({ id: uid('pay'), memberId: m.id, amount: -Math.min(st, -nn), method: 'cash', note: 'Kết chuyển sau khi dọn dữ liệu tháng trước', proof: null, status: 'approved', auto: true, createdAt: nowStr(), ts: Date.now() });
-        }
-      });
       FB().delItems(ids).catch(fbErr);
       addLog(`Tự động xóa ${ids.length} khoản chi không cố định của các tháng trước (ngày ${PURGE_DAY})`);
       showToast(`Đã tự động dọn ${ids.length} khoản chi tháng trước`);
@@ -1616,6 +1675,7 @@ function renderCards() {
     const memberSelfPaid = c.selfPaid[m.id] || 0;
     const memberOwedFromOthers = c.owedFromOthers[m.id] || 0;
     const totalSettled = c.settled[m.id] || 0;
+    const memberXfer = c.xfer[m.id] || 0;
     const net = c.net[m.id] || 0;
 
     const memberPayments = (state.payments || []).filter(p => p.memberId === m.id);
@@ -1709,6 +1769,11 @@ function renderCards() {
             <span>Trừ tiền đã đóng quỹ:</span>
             <span class="font-mono shrink-0">- ${fmt(totalSettled)}</span>
           </div>` : ''}
+          ${memberXfer > 0 ? `<div class="flex justify-between gap-2 text-amber-300">
+            <span>Đã chuyển sang Sổ Công Nợ:</span>
+            <span class="font-mono shrink-0">- ${fmt(memberXfer)}</span>
+          </div>` : ''}
+          ${(c.buckets[m.id] || []).filter(b => Math.round(b.remain) !== 0).map(b => `<div class="flex justify-between gap-2 text-[11px] text-gray-400 pl-2 border-l border-white/15"><span>${esc(bucketLabel(b.ym))}</span><span class="font-mono shrink-0">${fmt(b.remain)}</span></div>`).join('')}
           <div class="pt-2 mt-1 border-t border-white/10 flex justify-between items-center gap-2 font-bold text-sm">
             <span class="${net > 0 ? 'text-pink-300' : net < 0 ? 'text-emerald-300' : 'text-gray-300'}">
               ${net > 0 ? 'TỔNG CÒN PHẢI ĐÓNG:' : net < 0 ? 'TỔNG ĐƯỢC NHẬN LẠI:' : 'TỔNG SỐ DƯ:'}
@@ -1736,10 +1801,10 @@ function renderCards() {
             <h4 class="text-xs font-semibold text-pink-400 mb-2 uppercase tracking-wider flex justify-between gap-2"><span><i class="fas fa-arrow-down mr-1"></i>Các khoản phải đóng (từ bill khác)</span><span>${fmt(memberOwedFromOthers)}</span></h4>
             <div class="max-h-28 overflow-y-auto pr-1">${owedItemsFromOthers.map(i => row(i.name, i.split[m.id])).join('') || '<p class="text-xs text-gray-500 italic">Không có khoản nào</p>'}</div>
           </div>
-          ${memberPayments.filter(p => p.status === 'approved').length ? `
+          ${memberPayments.filter(p => p.status === 'approved' && p.method !== 'xfer' && payAllocs(p).some(a => !a.debtId)).length ? `
           <div class="bg-black/20 rounded-xl p-3 border border-white/5">
             <h4 class="text-xs font-semibold text-cyan-300 mb-2 uppercase tracking-wider flex justify-between gap-2"><span><i class="fas fa-check-circle mr-1"></i>Lịch sử đã đóng quỹ</span><span>${fmt(totalSettled)}</span></h4>
-            <div class="max-h-24 overflow-y-auto pr-1">${memberPayments.filter(p => p.status === 'approved').map(p => row(
+            <div class="max-h-24 overflow-y-auto pr-1">${memberPayments.filter(p => p.status === 'approved' && p.method !== 'xfer' && payAllocs(p).some(a => !a.debtId)).map(p => row(
               `${p.method === 'qr' ? 'QR' : 'Tiền mặt'}: ${p.note || 'Đóng quỹ'} → ${payTargetLabel(p)}`,
               p.amount,
               p.proof ? ` <button data-action="view-pay-proof" data-id="${p.id}" class="text-indigo-300 ml-1" title="Xem bill chuyển khoản"><i class="fas fa-image"></i></button>` : ''
@@ -2119,7 +2184,8 @@ function submitPayment() {
   const note = $('pm-note').value.trim();
   if (!amount || amount <= 0) return showToast('Nhập số tiền đóng lớn hơn 0', true);
   const tgt = $('pm-target').value;
-  const debtId = tgt === 'month' ? null : tgt;
+  const tgtMonth = tgt.startsWith('m:') ? tgt.slice(2) : null;
+  const debtId = tgtMonth ? null : tgt;
   if (debtId) {
     const dd = (state.debts || []).find(x => x.id === debtId);
     if (!dd || dd.status !== 'approved') return showToast('Thẻ nợ này không còn hiệu lực, hãy chọn lại thẻ', true);
@@ -2131,7 +2197,7 @@ function submitPayment() {
     id: uid('pay'),
     memberId: payMemberId,
     amount,
-    allocs: [{ debtId, amount }],
+    allocs: [{ debtId, month: tgtMonth, amount }],
     method: isQr ? 'qr' : 'cash',
     note,
     proof: isQr ? payProofData : null,
@@ -2522,7 +2588,7 @@ document.addEventListener('click', e => {
       case 'approve-debt': {
         if (!requireAdmin()) return;
         const d = (state.debts || []).find(x => x.id === id); if (!d) return;
-        d.status = 'approved'; d.approvedAt = nowStr();
+        d.status = 'approved'; d.approvedAt = nowStr(); makeDebtTransfer(d);
         expandedDebtFolders.add(d.memberId);
         addLog(`Chủ nhà duyệt ghi nợ của ${memberName(d.memberId)}`, d.amount);
         saveMeta(); renderAll(); showToast('Đã duyệt khoản ghi nợ'); return;
@@ -2537,13 +2603,12 @@ document.addEventListener('click', e => {
       case 'mark-debt-paid': {
         if (!requireAdmin()) return;
         const d = (state.debts || []).find(x => x.id === id); if (!d) return;
-        openDialog({ title: 'Xác nhận đã trả nợ?', msg: `${memberName(d.memberId)} trả khoản nợ ${fmt(d.amount)}? Số tiền này sẽ được trừ vào số dư trên thẻ cá nhân.`, okText: 'Xác nhận', cb: () => {
+        openDialog({ title: 'Xác nhận đã trả nợ?', msg: `${memberName(d.memberId)} trả khoản nợ ${fmt(d.amount)}? Khoản này chỉ ghi vào Sổ Công Nợ, không cộng vào quỹ của thẻ cá nhân.`, okText: 'Xác nhận', cb: () => {
           d.status = 'paid'; d.paidAt = nowStr();
           state.payments = state.payments || [];
           const remainBefore = Math.max(0, d.amount - debtPaidSum(d.id));
           let payAmt = remainBefore;
-          if (d.auto) payAmt = Math.max(0, Math.min(payAmt, Math.round(compute().net[d.memberId] || 0)));
-          d.viaPay = payAmt >= remainBefore;
+          d.viaPay = true;
           if (payAmt > 0) state.payments.push({
             id: uid('pay'), memberId: d.memberId, amount: payAmt, allocs: [{ debtId: d.id, amount: payAmt }], method: 'cash',
             note: 'Trả nợ: ' + (d.note || (d.dueDate ? fmtDate(d.dueDate) : 'Sổ công nợ')), proof: null, status: 'approved', createdAt: nowStr(), ts: Date.now()
@@ -2558,6 +2623,7 @@ document.addEventListener('click', e => {
         const d = (state.debts || []).find(x => x.id === id); if (!d) return;
         openDialog({ title: 'Xóa thẻ nợ?', msg: `${memberName(d.memberId)} — ${fmt(d.amount)}`, okText: 'Xóa', cb: () => {
           state.debts = state.debts.filter(x => x.id !== id);
+          state.payments = (state.payments || []).filter(x => x.debtRef !== d.id);
           addLog(`Xóa thẻ nợ của ${memberName(d.memberId)}`, d.amount);
           saveMeta(); renderAll(); showToast('Đã xóa thẻ nợ');
         }});
