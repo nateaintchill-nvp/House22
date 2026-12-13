@@ -900,7 +900,7 @@ function uPayNew(u, before) { (state.payments || []).forEach(p => { if (!before.
 
 function askUndo(l) {
   if (!requireAdmin() || !l || !l.undo || l.undone) return;
-  openDialog({ title: 'Hoàn tác thao tác này?', msg: `"${l.text}" (${l.t}). Dữ liệu liên quan sẽ được trả về trạng thái trước thao tác. Nếu sau đó khoản này còn bị sửa tiếp thì các sửa đổi đó cũng bị ghi đè.`, okText: 'Hoàn tác', cb: () => doUndo(l) });
+  openDialog({ title: 'Hoàn tác thao tác này?', msg: `"${l.text}" (${l.t}). Dữ liệu liên quan sẽ được trả về trạng thái trước thao tác. Nếu sau đó khoản này còn bị sửa tiếp thì các sửa đổi đó cũng bị ghi đè.`, okText: 'Hoàn tác', cb: () => { try { doUndo(l); } catch (err) { fbErr(err); } } });
 }
 function doUndo(l) {
   if (!requireAdmin() || !l || !l.undo || l.undone) return;
@@ -2047,10 +2047,11 @@ function renderDebts() {
 
 function renderHistory() {
   const logs = state.log, anyUndo = isAdmin && logs.some(l => l.id && l.undo && !l.undone);
+  const noUndoHint = (isAdmin && logs.length && !anyUndo) ? '<p class="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/25 rounded-xl px-3 py-2"><i class="fas fa-info-circle mr-1.5"></i>Chưa có dòng nào hoàn tác được. Các dòng cũ (tạo trước khi có tính năng này) không hỗ trợ — hãy thực hiện một thao tác mới (thêm/sửa/xóa khoản chi, duyệt đóng tiền...) rồi thử nhấn đúp vào dòng mới đó.</p>' : '';
   const hint = anyUndo ? '<p class="text-[11px] text-indigo-300 bg-indigo-500/10 border border-indigo-500/25 rounded-xl px-3 py-2"><i class="fas fa-undo mr-1.5 text-pink-300"></i>Chủ nhà: nhấn đúp vào thẻ có biểu tượng <i class="fas fa-undo text-pink-300"></i> để hoàn tác thao tác đó.</p>' : '';
-  $('history-list').innerHTML = hint + (logs.length ? logs.map(l => {
+  $('history-list').innerHTML = hint + noUndoHint + (logs.length ? logs.map((l, i) => {
     const can = isAdmin && l.id && l.undo && !l.undone;
-    return `<div ${l.id ? `data-log="${esc(l.id)}"` : ''} style="touch-action:manipulation" class="flex items-center justify-between gap-3 p-3 bg-white/5 rounded-xl border border-white/5 border-l-4 ${l.undone ? 'border-l-gray-500 opacity-60' : 'border-l-pink-500'} ${can ? 'cursor-pointer select-none hover:bg-white/10' : ''}">
+    return `<div data-log="${esc(l.id || 'idx' + i)}" style="touch-action:manipulation" class="flex items-center justify-between gap-3 p-3 bg-white/5 rounded-xl border border-white/5 border-l-4 ${l.undone ? 'border-l-gray-500 opacity-60' : 'border-l-pink-500'} ${can ? 'cursor-pointer select-none hover:bg-white/10' : ''}">
       <div class="min-w-0"><p class="text-sm font-medium break-words ${l.undone ? 'line-through' : ''}">${esc(l.text)}</p><p class="text-xs text-gray-400 mt-1">${esc(l.t)}${l.undone ? ` • <span class="text-amber-300">Đã hoàn tác${l.undoneAt ? ' lúc ' + esc(l.undoneAt) : ''}</span>` : ''}</p></div>
       <div class="flex items-center gap-2 shrink-0">
         ${l.amount != null ? `<span class="font-mono text-pink-400 font-bold text-sm">${fmt(l.amount)}</span>` : ''}
@@ -2067,11 +2068,11 @@ $('history-list').addEventListener('click', e => {
   const id = card.dataset.log, now = Date.now();
   if (lastLogTap.id === id && now - lastLogTap.t < 450) {
     lastLogTap = { id: null, t: 0 };
-    const l = state.log.find(x => x.id === id);
+    const l = id.startsWith('idx') ? state.log[Number(id.slice(3))] : state.log.find(x => x.id === id);
     if (!l) return;
     if (l.undone) showToast('Thao tác này đã được hoàn tác rồi', true);
-    else if (!l.undo) showToast('Thao tác này không hỗ trợ hoàn tác', true);
-    else askUndo(l);
+    else if (!l.id || !l.undo) showToast('Dòng này không hoàn tác được (dòng cũ hoặc loại thao tác không hỗ trợ)', true);
+    else { try { askUndo(l); } catch (err) { fbErr(err); } }
   } else lastLogTap = { id, t: now };
 });
 
