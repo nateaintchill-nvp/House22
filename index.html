@@ -869,9 +869,79 @@ function saveMeta() {
   return FB().setMeta(meta).catch(fbErr);
 }
 function save() { return saveMeta(); }
-function addLog(text, amount) {
+function addLog(text, amount, undo) {
   if (!FB()) return;
-  FB().addLog({ ts: Date.now(), t: nowStr(), text, amount: amount ?? null }).catch(fbErr);
+  const now = Date.now();
+  const l = { id: 'l' + now + Math.random().toString(36).slice(2, 6), ts: now, t: nowStr(), text, amount: amount ?? null };
+  if (undo && (Object.keys(undo.p).length || Object.keys(undo.d).length || Object.keys(undo.i).length || Object.keys(undo.m).length || Array.isArray(undo.em))) l.undo = undo;
+  FB().addLog(l).catch(fbErr);
+}
+
+/* ================= HOÀN TÁC (mỗi dòng lịch sử lưu ảnh chụp "trước khi thay đổi") ================= */
+const cloneObj = o => JSON.parse(JSON.stringify(o));
+const newUndo = () => ({ p: {}, d: {}, i: {}, m: {}, em: null });
+function uPay(u, id, keepProof) {
+  if (id in u.p) return;
+  const x = (state.payments || []).find(y => y.id === id);
+  u.p[id] = x ? cloneObj(x) : null;
+  if (u.p[id] && !keepProof) delete u.p[id].proof;
+}
+function uDebt(u, id) { if (id in u.d) return; const x = (state.debts || []).find(y => y.id === id); u.d[id] = x ? cloneObj(x) : null; }
+function uAllDebts(u) { (state.debts || []).forEach(d => uDebt(u, d.id)); }
+function uItem(u, id, keepPhoto) {
+  if (id in u.i) return;
+  const x = state.items.find(y => y.id === id);
+  u.i[id] = x ? cloneObj(x) : null;
+  if (u.i[id] && !keepPhoto) delete u.i[id].photo;
+}
+function uMember(u, id) { if (id in u.m) return; const x = state.members.find(y => y.id === id); u.m[id] = x ? x.name : null; }
+const payIds = () => new Set((state.payments || []).map(p => p.id));
+function uPayNew(u, before) { (state.payments || []).forEach(p => { if (!before.has(p.id) && !(p.id in u.p)) u.p[p.id] = null; }); }
+
+function askUndo(l) {
+  if (!requireAdmin() || !l || !l.undo || l.undone) return;
+  openDialog({ title: 'Hoàn tác thao tác này?', msg: `"${l.text}" (${l.t}). Dữ liệu liên quan sẽ được trả về trạng thái trước thao tác. Nếu sau đó khoản này còn bị sửa tiếp thì các sửa đổi đó cũng bị ghi đè.`, okText: 'Hoàn tác', cb: () => doUndo(l) });
+}
+function doUndo(l) {
+  if (!requireAdmin() || !l || !l.undo || l.undone) return;
+  const u = l.undo;
+  state.payments = state.payments || []; state.debts = state.debts || [];
+  /* Không gỡ thành viên mới thêm nếu đã phát sinh dữ liệu liên quan */
+  for (const id of Object.keys(u.m || {})) {
+    if (u.m[id] !== null) continue;
+    const used = state.items.some(i => i.payerId === id) || state.payments.some(p => p.memberId === id) || state.debts.some(d => d.memberId === id) || id === state.hostId;
+    if (used) return showToast('Không thể hoàn tác: thành viên này đã có dữ liệu liên quan', true);
+  }
+  Object.keys(u.p || {}).forEach(id => {
+    const b = u.p[id], i = state.payments.findIndex(x => x.id === id);
+    if (b) { if (b.proof === undefined && i >= 0) b.proof = state.payments[i].proof || null; if (i >= 0) state.payments[i] = b; else state.payments.push(b); }
+    else if (i >= 0) state.payments.splice(i, 1);
+  });
+  Object.keys(u.d || {}).forEach(id => {
+    const b = u.d[id], i = state.debts.findIndex(x => x.id === id);
+    if (b) { if (i >= 0) state.debts[i] = b; else state.debts.push(b); }
+    else if (i >= 0) state.debts.splice(i, 1);
+  });
+  Object.keys(u.i || {}).forEach(id => {
+    const b = u.i[id], i = state.items.findIndex(x => x.id === id);
+    if (b) {
+      if (b.photo === undefined && i >= 0) b.photo = state.items[i].photo || null;
+      if (i >= 0) state.items[i] = b; else state.items.push(b);
+      FB().setItem(b).catch(fbErr);
+    } else if (i >= 0) { state.items.splice(i, 1); FB().delItem(id).catch(fbErr); }
+  });
+  state.items.sort((x, y) => (x.ts || 0) - (y.ts || 0));
+  Object.keys(u.m || {}).forEach(id => {
+    const nm = u.m[id], m = state.members.find(x => x.id === id);
+    if (nm === null) { state.members = state.members.filter(x => x.id !== id); filteredMemberIds.delete(id); expandedMemberCards.delete(id); expandedDebtFolders.delete(id); }
+    else if (m) m.name = nm;
+  });
+  if (Array.isArray(u.em)) state.exportedMonths = [...u.em];
+  syncDebts();
+  l.undone = true; l.undoneAt = nowStr();
+  FB().setLog(l).catch(fbErr);
+  addLog('Hoàn tác: ' + l.text, l.amount);
+  saveMeta(); renderAll(); showToast('Đã hoàn tác thao tác');
 }
 
 const memberName = id => (state.members.find(m => m.id === id) || {}).name || '—';
@@ -1163,8 +1233,9 @@ function revertPayment(id) {
   if (!requireAdmin()) return;
   const p = (state.payments || []).find(x => x.id === id); if (!p) return;
   openDialog({ title: 'Hoàn về chờ duyệt?', msg: `${memberName(p.memberId)} — ${fmt(p.amount)}. Số tiền sẽ không còn được trừ khỏi thẻ nào cho tới khi duyệt lại.`, okText: 'Hoàn lại', cb: () => {
+    const u = newUndo(); uPay(u, p.id); uAllDebts(u);
     p.status = 'pending'; delete p.approvedAt; syncDebts();
-    addLog(`Chủ nhà hoàn khoản đóng của ${memberName(p.memberId)} về chờ duyệt`, p.amount);
+    addLog(`Chủ nhà hoàn khoản đóng của ${memberName(p.memberId)} về chờ duyệt`, p.amount, u);
     saveMeta(); renderAll(); showToast('Đã hoàn về trạng thái chờ duyệt');
   }});
 }
@@ -1172,8 +1243,9 @@ function deletePayment(id) {
   if (!requireAdmin()) return;
   const p = (state.payments || []).find(x => x.id === id); if (!p) return;
   openDialog({ title: 'Xóa khoản đóng tiền?', msg: `${memberName(p.memberId)} — ${fmt(p.amount)}. Số dư các thẻ sẽ được tính lại như chưa có khoản này.`, okText: 'Xóa', cb: () => {
+    const u = newUndo(); uPay(u, id, true); uAllDebts(u);
     state.payments = state.payments.filter(x => x.id !== id); syncDebts();
-    addLog(`Chủ nhà xóa khoản đóng của ${memberName(p.memberId)}`, p.amount);
+    addLog(`Chủ nhà xóa khoản đóng của ${memberName(p.memberId)}`, p.amount, u);
     saveMeta(); renderAll(); showToast('Đã xóa khoản đóng tiền');
   }});
 }
@@ -1248,6 +1320,7 @@ function saveAlloc() {
   if (!amount || amount <= 0) return showToast('Tổng số tiền phải lớn hơn 0', true);
   const sum = Object.values(allocDraft).reduce((s, v) => s + v, 0);
   if (sum !== amount) return showToast(`Tổng chia (${fmt(sum)}) chưa khớp tổng tiền (${fmt(amount)})`, true);
+  const au = newUndo(); uPay(au, p.id); uAllDebts(au);
   const prev = p.status, st = $('am-status').value;
   p.memberId = mid; p.amount = amount; p.note = $('am-note').value.trim();
   p.allocs = Object.keys(allocDraft).filter(k => allocDraft[k] > 0).map(k => ({ debtId: (k === 'month' || k.startsWith('m:')) ? null : k, month: k.startsWith('m:') ? k.slice(2) : null, amount: allocDraft[k] }));
@@ -1255,7 +1328,7 @@ function saveAlloc() {
   if (st === 'approved' && prev !== 'approved') p.approvedAt = nowStr();
   if (st === 'pending') delete p.approvedAt;
   syncDebts();
-  addLog(`Chủ nhà sửa/phân bổ lại khoản đóng của ${memberName(mid)} → ${payTargetLabel(p)}`, amount);
+  addLog(`Chủ nhà sửa/phân bổ lại khoản đóng của ${memberName(mid)} → ${payTargetLabel(p)}`, amount, au);
   saveMeta(); $('alloc-modal').classList.remove('open'); allocPayId = null;
   renderAll(); showToast('Đã lưu phân bổ');
 }
@@ -1973,12 +2046,34 @@ function renderDebts() {
 }
 
 function renderHistory() {
-  $('history-list').innerHTML = state.log.length ? state.log.map(l => `
-    <div class="flex items-center justify-between gap-3 p-3 bg-white/5 rounded-xl border border-white/5 border-l-4 border-l-pink-500">
-      <div class="min-w-0"><p class="text-sm font-medium break-words">${esc(l.text)}</p><p class="text-xs text-gray-400 mt-1">${esc(l.t)}</p></div>
-      ${l.amount != null ? `<span class="font-mono text-pink-400 font-bold shrink-0 text-sm">${fmt(l.amount)}</span>` : ''}
-    </div>`).join('') : '<p class="text-gray-500 text-center py-4 text-sm">Chưa có hoạt động nào</p>';
+  const logs = state.log, anyUndo = isAdmin && logs.some(l => l.id && l.undo && !l.undone);
+  const hint = anyUndo ? '<p class="text-[11px] text-indigo-300 bg-indigo-500/10 border border-indigo-500/25 rounded-xl px-3 py-2"><i class="fas fa-undo mr-1.5 text-pink-300"></i>Chủ nhà: nhấn đúp vào thẻ có biểu tượng <i class="fas fa-undo text-pink-300"></i> để hoàn tác thao tác đó.</p>' : '';
+  $('history-list').innerHTML = hint + (logs.length ? logs.map(l => {
+    const can = isAdmin && l.id && l.undo && !l.undone;
+    return `<div ${l.id ? `data-log="${esc(l.id)}"` : ''} style="touch-action:manipulation" class="flex items-center justify-between gap-3 p-3 bg-white/5 rounded-xl border border-white/5 border-l-4 ${l.undone ? 'border-l-gray-500 opacity-60' : 'border-l-pink-500'} ${can ? 'cursor-pointer select-none hover:bg-white/10' : ''}">
+      <div class="min-w-0"><p class="text-sm font-medium break-words ${l.undone ? 'line-through' : ''}">${esc(l.text)}</p><p class="text-xs text-gray-400 mt-1">${esc(l.t)}${l.undone ? ` • <span class="text-amber-300">Đã hoàn tác${l.undoneAt ? ' lúc ' + esc(l.undoneAt) : ''}</span>` : ''}</p></div>
+      <div class="flex items-center gap-2 shrink-0">
+        ${l.amount != null ? `<span class="font-mono text-pink-400 font-bold text-sm">${fmt(l.amount)}</span>` : ''}
+        ${can ? '<i class="fas fa-undo text-xs text-pink-300" title="Nhấn đúp để hoàn tác"></i>' : ''}
+      </div>
+    </div>`;
+  }).join('') : '<p class="text-gray-500 text-center py-4 text-sm">Chưa có hoạt động nào</p>');
 }
+/* Nhấn đúp (hoạt động cả trên điện thoại) vào thẻ lịch sử -> hoàn tác, chỉ Chủ nhà */
+let lastLogTap = { id: null, t: 0 };
+$('history-list').addEventListener('click', e => {
+  const card = e.target.closest('[data-log]');
+  if (!card || !isAdmin) return;
+  const id = card.dataset.log, now = Date.now();
+  if (lastLogTap.id === id && now - lastLogTap.t < 450) {
+    lastLogTap = { id: null, t: 0 };
+    const l = state.log.find(x => x.id === id);
+    if (!l) return;
+    if (l.undone) showToast('Thao tác này đã được hoàn tác rồi', true);
+    else if (!l.undo) showToast('Thao tác này không hỗ trợ hoàn tác', true);
+    else askUndo(l);
+  } else lastLogTap = { id, t: now };
+});
 
 /* ================= DIALOG CHUNG ================= */
 let dlgCb = null;
@@ -2091,14 +2186,16 @@ function saveItem() {
   if (editingId) {
     if (!requireAdmin()) return;
     const it = state.items.find(i => i.id === editingId);
+    const u = newUndo(); uItem(u, it.id);
     Object.assign(it, { name, amount, category, payerId, split, photo: draftPhoto });
     FB().setItem(it).catch(fbErr);
-    addLog(`Sửa: ${name}`, amount);
+    addLog(`Sửa: ${name}`, amount, u);
   } else {
     const ni = { id: uid('i'), name, amount, category, payerId, split, photo: draftPhoto, createdAt: nowStr(), ts: Date.now(), by: myEmail() };
+    const u = newUndo(); uItem(u, ni.id);
     state.items.push(ni);
     FB().setItem(ni).catch(fbErr);
-    addLog(`Thêm: ${name}${payerId ? ' (' + memberName(payerId) + ' trả)' : ''}`, amount);
+    addLog(`Thêm: ${name}${payerId ? ' (' + memberName(payerId) + ' trả)' : ''}`, amount, u);
   }
   $('item-modal').classList.remove('open');
   renderAll(); switchTab('quychung');
@@ -2109,8 +2206,9 @@ function deleteItem(id) {
   if (!requireAdmin()) return;
   const it = state.items.find(i => i.id === id); if (!it) return;
   openDialog({ title: 'Xóa khoản chi?', msg: `"${it.name}" — ${fmt(it.amount)}`, okText: 'Xóa', cb: () => {
+    const u = newUndo(); uItem(u, id, true);
     state.items = state.items.filter(i => i.id !== id);
-    addLog(`Xóa: ${it.name}`, it.amount); FB().delItem(id).catch(fbErr); renderAll(); showToast('Đã xóa khoản chi');
+    addLog(`Xóa: ${it.name}`, it.amount, u); FB().delItem(id).catch(fbErr); renderAll(); showToast('Đã xóa khoản chi');
   }});
 }
 
@@ -2206,8 +2304,9 @@ function submitPayment() {
     ts: Date.now()
   };
   state.payments = state.payments || [];
+  const pu = newUndo(); uPay(pu, p.id);
   state.payments.push(p);
-  addLog(isQr ? `${memberName(payMemberId)} gửi bill chuyển khoản QR (chờ duyệt)` : `${memberName(payMemberId)} gửi đóng tiền mặt (chờ duyệt)`, amount);
+  addLog(isQr ? `${memberName(payMemberId)} gửi bill chuyển khoản QR (chờ duyệt)` : `${memberName(payMemberId)} gửi đóng tiền mặt (chờ duyệt)`, amount, pu);
   saveMeta();
   $('pay-modal').classList.remove('open');
   renderAll();
@@ -2250,8 +2349,9 @@ function submitDebt() {
     ts: Date.now()
   };
   state.debts = state.debts || [];
+  const du = newUndo(); uDebt(du, d.id);
   state.debts.push(d);
-  addLog(`${memberName(debtMemberId)} tạo ghi nợ (hẹn trả ${fmtDate(dueDate)})`, amount);
+  addLog(`${memberName(debtMemberId)} tạo ghi nợ (hẹn trả ${fmtDate(dueDate)})`, amount, du);
   saveMeta();
   $('debt-modal').classList.remove('open');
   renderAll();
@@ -2298,16 +2398,18 @@ function saveAdminDebt() {
   if (editingDebtId) {
     const d = state.debts.find(x => x.id === editingDebtId);
     if (!d) return;
+    const au = newUndo(); uAllDebts(au);
     const prevStatus = d.status;
     const newStatus = $('adm-dm-status').value;
     Object.assign(d, { memberId, amount, note, dueDate, status: newStatus });
     d.viaPay = false;
     if (newStatus === 'paid' && prevStatus !== 'paid') d.paidAt = nowStr();
-    addLog(`Chủ nhà sửa thẻ nợ của ${memberName(memberId)}`, amount);
+    addLog(`Chủ nhà sửa thẻ nợ của ${memberName(memberId)}`, amount, au);
     showToast('Đã cập nhật thẻ nợ');
   } else {
+    const nu = newUndo(), ndId = uid('debt'); uAllDebts(nu); uDebt(nu, ndId);
     state.debts.push({
-      id: uid('debt'),
+      id: ndId,
       memberId,
       amount,
       dueDate,
@@ -2316,7 +2418,7 @@ function saveAdminDebt() {
       createdAt: nowStr(),
       ts: Date.now()
     });
-    addLog(`Chủ nhà thêm nợ cho ${memberName(memberId)}`, amount);
+    addLog(`Chủ nhà thêm nợ cho ${memberName(memberId)}`, amount, nu);
     showToast('Đã thêm khoản nợ vào folder');
   }
 
@@ -2373,8 +2475,9 @@ function runExportMonthPDF() {
   const items = state.items.filter(it => getItemMonth(it) === ym);
   const total = items.reduce((s, it) => s + it.amount, 0);
 
+  const eu = newUndo(); eu.em = [...(state.exportedMonths || [])];
   state.exportedMonths = Array.from(new Set([...(state.exportedMonths || []), ym]));
-  addLog(`Xuất báo cáo PDF ${fmtMonthLabel(ym)}`, total);
+  addLog(`Xuất báo cáo PDF ${fmtMonthLabel(ym)}`, total, eu);
   saveMeta();
   $('export-month-modal').classList.remove('open');
   renderAll();
@@ -2446,8 +2549,9 @@ function addMember() {
     if (!name) return showToast('Tên không được để trống', true);
     if (state.members.some(m => m.name.toLowerCase() === name.toLowerCase())) return showToast('Tên đã tồn tại', true);
     const m = { id: uid('m'), name };
+    const u = newUndo(); uMember(u, m.id);
     state.members.push(m);
-    addLog(`Thêm thành viên: ${name}`); save(); renderAll(); showToast('Đã thêm ' + name);
+    addLog(`Thêm thành viên: ${name}`, null, u); save(); renderAll(); showToast('Đã thêm ' + name);
   }});
 }
 
@@ -2458,7 +2562,8 @@ function renameMember(id) {
     const name = (v || '').trim();
     if (!name) return showToast('Tên không được để trống', true);
     if (state.members.some(x => x.id !== id && x.name.toLowerCase() === name.toLowerCase())) return showToast('Tên đã tồn tại', true);
-    addLog(`Đổi tên ${m.name} → ${name}`); m.name = name; save(); renderAll();
+    const u = newUndo(); uMember(u, id);
+    addLog(`Đổi tên ${m.name} → ${name}`, null, u); m.name = name; save(); renderAll();
   }});
 }
 
@@ -2588,22 +2693,25 @@ document.addEventListener('click', e => {
       case 'approve-debt': {
         if (!requireAdmin()) return;
         const d = (state.debts || []).find(x => x.id === id); if (!d) return;
-        d.status = 'approved'; d.approvedAt = nowStr(); makeDebtTransfer(d);
+        const u = newUndo(), ids0 = payIds(); uDebt(u, d.id);
+        d.status = 'approved'; d.approvedAt = nowStr(); makeDebtTransfer(d); uPayNew(u, ids0);
         expandedDebtFolders.add(d.memberId);
-        addLog(`Chủ nhà duyệt ghi nợ của ${memberName(d.memberId)}`, d.amount);
+        addLog(`Chủ nhà duyệt ghi nợ của ${memberName(d.memberId)}`, d.amount, u);
         saveMeta(); renderAll(); showToast('Đã duyệt khoản ghi nợ'); return;
       }
       case 'reject-debt': {
         if (!requireAdmin()) return;
         const d = (state.debts || []).find(x => x.id === id); if (!d) return;
+        const u = newUndo(); uDebt(u, id);
         state.debts = state.debts.filter(x => x.id !== id);
-        addLog(`Từ chối ghi nợ của ${memberName(d.memberId)}`, d.amount);
+        addLog(`Từ chối ghi nợ của ${memberName(d.memberId)}`, d.amount, u);
         saveMeta(); renderAll(); showToast('Đã từ chối yêu cầu ghi nợ'); return;
       }
       case 'mark-debt-paid': {
         if (!requireAdmin()) return;
         const d = (state.debts || []).find(x => x.id === id); if (!d) return;
         openDialog({ title: 'Xác nhận đã trả nợ?', msg: `${memberName(d.memberId)} trả khoản nợ ${fmt(d.amount)}? Khoản này chỉ ghi vào Sổ Công Nợ, không cộng vào quỹ của thẻ cá nhân.`, okText: 'Xác nhận', cb: () => {
+          const u = newUndo(), ids0 = payIds(); uDebt(u, d.id);
           d.status = 'paid'; d.paidAt = nowStr();
           state.payments = state.payments || [];
           const remainBefore = Math.max(0, d.amount - debtPaidSum(d.id));
@@ -2613,7 +2721,8 @@ document.addEventListener('click', e => {
             id: uid('pay'), memberId: d.memberId, amount: payAmt, allocs: [{ debtId: d.id, amount: payAmt }], method: 'cash',
             note: 'Trả nợ: ' + (d.note || (d.dueDate ? fmtDate(d.dueDate) : 'Sổ công nợ')), proof: null, status: 'approved', createdAt: nowStr(), ts: Date.now()
           });
-          addLog(`${memberName(d.memberId)} đã trả nợ xong`, d.amount);
+          uPayNew(u, ids0);
+          addLog(`${memberName(d.memberId)} đã trả nợ xong`, d.amount, u);
           saveMeta(); renderAll(); showToast('Đã xác nhận trả nợ & cập nhật thẻ cá nhân!');
         }});
         return;
@@ -2622,9 +2731,11 @@ document.addEventListener('click', e => {
         if (!requireAdmin()) return;
         const d = (state.debts || []).find(x => x.id === id); if (!d) return;
         openDialog({ title: 'Xóa thẻ nợ?', msg: `${memberName(d.memberId)} — ${fmt(d.amount)}`, okText: 'Xóa', cb: () => {
+          const u = newUndo(); uAllDebts(u);
+          (state.payments || []).filter(x => x.debtRef === d.id).forEach(x => uPay(u, x.id, true));
           state.debts = state.debts.filter(x => x.id !== id);
           state.payments = (state.payments || []).filter(x => x.debtRef !== d.id);
-          addLog(`Xóa thẻ nợ của ${memberName(d.memberId)}`, d.amount);
+          addLog(`Xóa thẻ nợ của ${memberName(d.memberId)}`, d.amount, u);
           saveMeta(); renderAll(); showToast('Đã xóa thẻ nợ');
         }});
         return;
@@ -2632,15 +2743,17 @@ document.addEventListener('click', e => {
       case 'approve-pay': {
         if (!requireAdmin()) return;
         const p = (state.payments || []).find(x => x.id === id); if (!p) return;
+        const u = newUndo(); uPay(u, p.id); uAllDebts(u);
         p.status = 'approved'; p.approvedAt = nowStr(); syncDebts();
-        addLog(`Chủ nhà xác nhận đã nhận tiền (${p.method === 'qr' ? 'QR' : 'tiền mặt'}) của ${memberName(p.memberId)}`, p.amount);
+        addLog(`Chủ nhà xác nhận đã nhận tiền (${p.method === 'qr' ? 'QR' : 'tiền mặt'}) của ${memberName(p.memberId)}`, p.amount, u);
         saveMeta(); renderAll(); showToast('Đã duyệt khoản đóng tiền & trừ vào thẻ cá nhân!'); return;
       }
       case 'reject-pay': {
         if (!requireAdmin()) return;
         const p = (state.payments || []).find(x => x.id === id); if (!p) return;
+        const u = newUndo(); uPay(u, id, true);
         state.payments = state.payments.filter(x => x.id !== id);
-        addLog(`Từ chối khoản đóng tiền (${p.method === 'qr' ? 'QR' : 'tiền mặt'}) của ${memberName(p.memberId)}`, p.amount);
+        addLog(`Từ chối khoản đóng tiền (${p.method === 'qr' ? 'QR' : 'tiền mặt'}) của ${memberName(p.memberId)}`, p.amount, u);
         saveMeta(); renderAll(); showToast('Đã từ chối khoản đóng tiền'); return;
       }
 
@@ -2926,8 +3039,9 @@ function saveReceipt() {
     photo: rc.photo, lines: rc.lines, printedTotal: rc.printedTotal
   };
   let it;
-  if (rc.itemId) { it = state.items.find(i => i.id === rc.itemId); Object.assign(it, data); addLog('Sửa bill: ' + data.name, total); }
-  else { it = { id: uid('i'), createdAt: nowStr(), ts: Date.now(), by: myEmail(), ...data }; state.items.push(it); addLog('Thêm bill: ' + data.name + (rc.payerId ? ' (' + memberName(rc.payerId) + ' trả)' : ''), total); }
+  const ru = newUndo();
+  if (rc.itemId) { it = state.items.find(i => i.id === rc.itemId); uItem(ru, it.id); Object.assign(it, data); addLog('Sửa bill: ' + data.name, total, ru); }
+  else { it = { id: uid('i'), createdAt: nowStr(), ts: Date.now(), by: myEmail(), ...data }; uItem(ru, it.id); state.items.push(it); addLog('Thêm bill: ' + data.name + (rc.payerId ? ' (' + memberName(rc.payerId) + ' trả)' : ''), total, ru); }
   FB().setItem(it).catch(fbErr);
   $('rc-modal').classList.remove('open'); rc = null;
   renderAll(); switchTab('quychung'); showToast('Đã lưu bill & chia tiền!');
@@ -3089,7 +3203,8 @@ if (!firebaseConfig.projectId) {
     setItem: it => setDoc(doc(itemsCol, it.id), clean(it)),
     delItem: id => deleteDoc(doc(itemsCol, id)),
     setItems, delItems, replaceAll,
-    addLog: l => setDoc(doc(logCol, 'l' + l.ts + Math.random().toString(36).slice(2, 6)), clean(l)),
+    addLog: l => setDoc(doc(logCol, l.id || ('l' + l.ts + Math.random().toString(36).slice(2, 6))), clean(l)),
+    setLog: l => setDoc(doc(logCol, l.id), clean(l)),
     setConfig: c => setDoc(cfgRef, clean(c)),
     getKey: async () => { const s = await getDoc(keyRef); return s.exists() ? s.data() : {}; },
     setKey: k => setDoc(keyRef, clean(k)),
